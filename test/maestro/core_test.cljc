@@ -561,3 +561,139 @@
       (is (empty? (:unreachable analysis)))
       (is (empty? (:no-path-to-end analysis)))
       (is (empty? (:cycles analysis))))))
+
+
+(deftest rethrow-control-signal-sync
+  (let [signal (ex-info "control" {:control true})
+        spec (fsm/compile
+              {:fsm {:maestro.core/start {:handler (fn [_ _] (throw signal))
+                                          :dispatches [[:maestro.core/end (constantly true)]]}}
+               :opts {:rethrow? #(-> % ex-data :control)}})]
+    (is (identical? signal
+                    (try
+                      (fsm/run spec)
+                      (catch #?(:clj Exception :cljs :default) e e))))))
+
+(deftest rethrow-control-signal-async-error-callback
+  (let [signal (ex-info "control" {:control true})
+        spec (fsm/compile
+              {:fsm {:maestro.core/start {:handler (fn [_ _ _ error-callback]
+                                                     #?(:clj  (future (error-callback signal))
+                                                        :cljs (js/setTimeout #(error-callback signal) 0)))
+                                          :async? true
+                                          :dispatches [[:maestro.core/end (constantly true)]]}}
+               :opts {:rethrow? #(-> % ex-data :control)}})]
+    #?(:clj
+       (let [thrown (try @(fsm/run spec) nil (catch Exception e e))]
+         (is (identical? signal (or (ex-cause thrown) thrown))))
+       :cljs
+       (async done
+              (-> (fsm/run spec)
+                  (p/then (fn [_]
+                            (is false "control signal unexpectedly resolved")
+                            (done)))
+                  (p/catch (fn [err]
+                             (is (identical? signal err))
+                             (done))))))))
+
+
+#?(:clj
+   (defn- bounded-thrown
+     [execution]
+     (try
+       (let [value (deref execution 1000 ::pending)]
+         (if (= ::pending value) ::pending value))
+       (catch Exception e e))))
+
+(defn- async-control-spec
+  [signal failure-point]
+  (fsm/compile
+   {:fsm {:maestro.core/start
+          {:handler (fn [_ data callback _]
+                      #?(:clj  (future (callback data))
+                         :cljs (js/setTimeout #(callback data) 0)))
+           :async? true
+           :dispatches [[:maestro.core/end
+                         (if (= :dispatch failure-point)
+                           (fn [_] (throw signal))
+                           (constantly true))
+                         :done]]}}
+    :opts {:rethrow? #(-> % ex-data :control)
+           :post (if (= :post failure-point)
+                   (fn [state _] (if (:last-state-id state) (throw signal) state))
+                   (fn [state _] state))}}))
+
+(deftest async-dispatch-control-signal-rejects-execution
+  (let [signal (ex-info "control" {:control true})]
+    #?(:clj
+       (is (identical? signal
+                       (some-> (bounded-thrown (fsm/run (async-control-spec signal :dispatch)))
+                               ex-cause)))
+       :cljs
+       (async done
+              (-> (fsm/run (async-control-spec signal :dispatch))
+                  (p/catch (fn [err]
+                             (is (identical? signal err))
+                             (done))))))))
+
+(deftest async-post-control-signal-rejects-execution
+  (let [signal (ex-info "control" {:control true})]
+    #?(:clj
+       (is (identical? signal
+                       (some-> (bounded-thrown (fsm/run (async-control-spec signal :post)))
+                               ex-cause)))
+       :cljs
+       (async done
+              (-> (fsm/run (async-control-spec signal :post))
+                  (p/catch (fn [err]
+                             (is (identical? signal err))
+                             (done))))))))
+
+(deftest immediate-async-rejection-stays-rejected
+  (let [signal (ex-info "control" {:control true})
+        spec (fsm/compile
+              {:fsm {:maestro.core/start {:handler (fn [_ _ _ error-callback]
+                                                     (error-callback signal))
+                                          :async? true
+                                          :dispatches [[:maestro.core/end (constantly true)]]}}
+               :opts {:rethrow? #(-> % ex-data :control)}})]
+    #?(:clj
+       (is (identical? signal (ex-cause (bounded-thrown (fsm/run spec)))))
+       :cljs
+       (async done
+              (-> (fsm/run spec)
+                  (p/catch (fn [err]
+                             (is (identical? signal err))
+                             (done))))))))
+
+(deftest async-handler-synchronous-control-throw-rejects-execution
+  (let [signal (ex-info "control" {:control true})
+        spec (fsm/compile
+              {:fsm {:maestro.core/start {:handler (fn [_ _ _ _] (throw signal))
+                                          :async? true
+                                          :dispatches [[:maestro.core/end (constantly true)]]}}
+               :opts {:rethrow? #(-> % ex-data :control)}})]
+    #?(:clj
+       (let [execution (try (fsm/run spec) (catch Exception e e))
+             thrown (bounded-thrown execution)]
+         (is (not (identical? signal execution)) "run returns an execution")
+         (is (identical? signal (ex-cause thrown))))
+       :cljs
+       (async done
+              (-> (fsm/run spec)
+                  (p/catch (fn [err]
+                             (is (identical? signal err))
+                             (done))))))))
+
+(deftest sync-dispatch-rethrows-accepted-cause
+  (let [signal (ex-info "control" {:control true})
+        wrapped (ex-info "wrapper" {} signal)
+        spec (fsm/compile
+              {:fsm {:maestro.core/start {:handler (fn [_ data] data)
+                                          :dispatches [[:maestro.core/end
+                                                        (fn [_] (throw wrapped))]]}}
+               :opts {:rethrow? #(-> % ex-data :control)}})]
+    (is (identical? signal
+                    (try
+                      (fsm/run spec)
+                      (catch #?(:clj Exception :cljs :default) e e))))))

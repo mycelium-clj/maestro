@@ -24,18 +24,30 @@
   #?(:clj (/ (double (- (System/nanoTime) start)) 1000000.0)
      :cljs (- (js/performance.now) start)))
 
+(defn- control-signal
+  [rethrow? throwable]
+  (when rethrow?
+    (loop [current throwable]
+      (cond
+        (nil? current) nil
+        (rethrow? current) current
+        :else (recur (ex-cause current))))))
+
 (defn normalize-handler
-  [current-state-id handler async?]
-  (if async?
-    handler
-    (fn [resources data callback error-handler]
-      (try
-        (callback (handler resources data))
-        (catch #?(:clj Exception :cljs :default) ex
-          (error-handler
-           (ex-info "execution error" {:current-state-id current-state-id
-                                       :data             data
-                                       :error            ex})))))))
+  ([current-state-id handler async?]
+   (normalize-handler current-state-id handler async? nil))
+  ([current-state-id handler async? rethrow?]
+   (if async?
+     handler
+     (fn [resources data callback error-handler]
+       (try
+         (callback (handler resources data))
+         (catch #?(:clj Exception :cljs :default) ex
+           (when-let [signal (control-signal rethrow? ex)] (throw signal))
+           (error-handler
+            (ex-info "execution error" {:current-state-id current-state-id
+                                        :data             data
+                                        :error            ex}))))))))
 
 (defn- validate-dispatch-targets [state-id dispatches valid-dispatch-targets]
   (doseq [[target _] dispatches]
@@ -52,9 +64,9 @@
   (if (ifn? pred) pred (sci/eval-form @ctx pred)))
 
 (defn- compile-state-handler
-  [state-id {:keys [handler dispatches async?]} ctx valid-dispatch-targets]
+  [state-id {:keys [handler dispatches async?]} ctx valid-dispatch-targets rethrow?]
   (validate-dispatch-targets state-id dispatches valid-dispatch-targets)
-  {:handler    (normalize-handler state-id handler async?)
+  {:handler    (normalize-handler state-id handler async? rethrow?)
    :dispatches (mapv (fn [[target pred label]]
                        (cond-> [target (compile-dispatch-pred ctx pred)]
                          (some? label) (conj label)))
@@ -68,13 +80,14 @@
 
 (defn- compile-dispatches [spec]
   (let [ctx (delay (sci/init {}))
-        valid-dispatch-targets (-> spec :fsm keys set (conj ::end ::halt ::error))]
+        valid-dispatch-targets (-> spec :fsm keys set (conj ::end ::halt ::error))
+        rethrow? (get-in spec [:opts :rethrow?])]
     (update spec :fsm
             (fn [fsm]
               (reduce
                (fn [fsm [id state-spec]]
                  (validate-state-spec id state-spec)
-                 (assoc fsm id (compile-state-handler id state-spec ctx valid-dispatch-targets)))
+                 (assoc fsm id (compile-state-handler id state-spec ctx valid-dispatch-targets rethrow?)))
                {}
                fsm)))))
 
@@ -162,7 +175,7 @@
 (defn- run-sync
   "Synchronous FSM execution using loop/recur. Works on both CLJ and CLJS.
    Used when no async handlers are present."
-  [fsm-map max-trace subscriptions pre post resources current-state-id trace data]
+  [fsm-map max-trace subscriptions pre post resources current-state-id trace data rethrow?]
   (let [initial (make-initial-fsm fsm-map max-trace subscriptions post resources
                                   current-state-id trace data)]
     (loop [{:keys [data current-state-id last-state-id opts] :as fsm} (pre initial resources)]
@@ -187,6 +200,7 @@
                              (vreset! next-state
                                       (resolve-next-state fsm resources dispatches post result-data start-time))
                              (catch #?(:clj Exception :cljs :default) e
+                               (when-let [signal (control-signal rethrow? e)] (throw signal))
                                (vreset! error-state
                                         (-> (update fsm :trace add-trace-segment
                                                     max-trace
@@ -195,6 +209,7 @@
                                                      :duration-ms (elapsed-ms start-time)})
                                             (assoc :current-state-id ::error :error e))))))
                 error-callback (fn [error]
+                                 (when-let [signal (control-signal rethrow? error)] (throw signal))
                                  (vreset! error-state
                                           (-> (update fsm :trace add-trace-segment
                                                       max-trace
@@ -212,7 +227,7 @@
    and CLJS (JS Promise). Returns a promise that resolves to the final result.
    Handlers that invoke their callback synchronously are iterated via loop/recur
    to stay stack-safe; truly async handlers use p/then chaining."
-  [fsm-map max-trace subscriptions pre post resources current-state-id trace data]
+  [fsm-map max-trace subscriptions pre post resources current-state-id trace data rethrow?]
   (let [initial (make-initial-fsm fsm-map max-trace subscriptions post resources
                                   current-state-id trace data)
         step (fn step [fsm]
@@ -233,34 +248,40 @@
 
                      :else
                      (let [start-time (current-time)
-                           d (p/deferred)]
-                       (let [callback (fn [result-data]
-                                        (try
-                                          (let [next (resolve-next-state fsm resources dispatches
-                                                                         post result-data start-time)]
-                                            (p/resolve d next))
-                                          (catch #?(:clj Exception :cljs :default) e
-                                            (p/resolve d
-                                                       (-> (update fsm :trace add-trace-segment
-                                                                   max-trace
-                                                                   {:state-id    current-state-id
-                                                                    :status      :error
-                                                                    :duration-ms (elapsed-ms start-time)})
-                                                           (assoc :current-state-id ::error :error e))))))
-                             error-callback (fn [error]
-                                              (p/resolve d
-                                                         (-> (update fsm :trace add-trace-segment
-                                                                     max-trace
-                                                                     {:state-id    current-state-id
-                                                                      :status      :error
-                                                                      :duration-ms (elapsed-ms start-time)})
-                                                             (assoc :current-state-id ::error
-                                                                    :error error))))]
-                         (handler resources data callback error-callback))
-                       ;; If handler resolved the deferred synchronously, loop
-                       ;; instead of chaining via p/then to stay stack-safe.
-                       (if (p/done? d)
+                           d (p/deferred)
+                           error-fsm (fn [error]
+                                       (-> (update fsm :trace add-trace-segment
+                                                   max-trace
+                                                   {:state-id current-state-id
+                                                    :status :error
+                                                    :duration-ms (elapsed-ms start-time)})
+                                           (assoc :current-state-id ::error :error error)))
+                           reject-or-error (fn [error]
+                                             (if-let [signal (control-signal rethrow? error)]
+                                               (p/reject d signal)
+                                               (p/resolve d (error-fsm error))))
+                           callback (fn [result-data]
+                                      (try
+                                        (p/resolve d
+                                                   (resolve-next-state fsm resources dispatches
+                                                                       post result-data start-time))
+                                        (catch #?(:clj Exception :cljs :default) e
+                                          (reject-or-error e))))
+                           error-callback reject-or-error]
+                       (try
+                         (handler resources data callback error-callback)
+                         (catch #?(:clj Exception :cljs :default) e
+                           (if-let [signal (control-signal rethrow? e)]
+                             (p/reject d signal)
+                             (throw e))))
+                       (cond
+                         (p/resolved? d)
                          (recur (pre (p/extract d) resources))
+
+                         (p/done? d)
+                         d
+
+                         :else
                          (p/then d (fn [next-fsm]
                                      (step (pre next-fsm resources))))))))))]
     (step (pre initial resources))))
@@ -275,7 +296,7 @@
    (run fsm resources {}))
   ([{fsm-map :fsm
      has-async? :has-async?
-     {:keys [max-trace subscriptions pre post]
+     {:keys [max-trace subscriptions pre post rethrow?]
       :or {max-trace 1000
            pre (fn [fsm _resources] fsm)
            post (fn [fsm _resources] fsm)}} :opts}
@@ -292,9 +313,9 @@
                   has-async?)]
      (if async?
        (execute-async fsm-map max-trace subscriptions pre post resources
-                      current-state-id trace data)
+                      current-state-id trace data rethrow?)
        (run-sync fsm-map max-trace subscriptions pre post resources
-                 current-state-id trace data)))))
+                 current-state-id trace data rethrow?)))))
 
 (defn run-async
   "Executes the FSM asynchronously, returns a deref-able future (JVM) or
