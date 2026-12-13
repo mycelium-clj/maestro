@@ -19,8 +19,8 @@ Maestro implements the above architecture using a map to describe overall state,
 Add the following dependency to your project:
 
 ```clojure
-{:deps {io.github.yogthos/maestro {:git/tag "v0.3.0"
-                                   :git/sha "c305818"}}}
+{:deps {io.github.yogthos/maestro {:git/tag "v0.4.0"
+                                   :git/sha "a79bb6f"}}}
 ```
 
 ### Usage
