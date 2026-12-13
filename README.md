@@ -36,7 +36,7 @@ The state machine is defined using a map where the identified for each state poi
 The state handler consists of a map containing the following keys:
 
 * `:handler` - the handler function accepts `resources` and input `state`, returns an updated state
-* `:dispatches` - a vector of dispatch targets along with functions that accept the current state and return a truthy value, the key associated with the first truthy return value will be executed
+* `:dispatches` - a vector of `[target predicate]` or `[target predicate label]` entries; the predicate accepts the current state, the first truthy match selects the target, and the optional label is exposed to post-interceptors as `:last-transition`
 * `:async?` - optional key to indicate that the handler is an async function
   
 ### Privileged states

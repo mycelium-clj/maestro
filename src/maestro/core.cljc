@@ -55,8 +55,9 @@
   [state-id {:keys [handler dispatches async?]} ctx valid-dispatch-targets]
   (validate-dispatch-targets state-id dispatches valid-dispatch-targets)
   {:handler    (normalize-handler state-id handler async?)
-   :dispatches (mapv (fn [[target pred]]
-                       [target (compile-dispatch-pred ctx pred)])
+   :dispatches (mapv (fn [[target pred label]]
+                       (cond-> [target (compile-dispatch-pred ctx pred)]
+                         (some? label) (conj label)))
                      dispatches)})
 
 (defn- validate-state-spec [id {:keys [handler dispatches] :as spec}]
@@ -84,7 +85,7 @@
   "Resolves the next FSM state given dispatches and data.
    Returns the updated FSM map or throws if no dispatch matches."
   [{:keys [current-state-id opts] :as fsm} resources dispatches post data start-time]
-  (let [target-id (ffirst (drop-while (fn [[_target selector]] (not (selector data))) dispatches))]
+  (let [[target-id _ transition] (first (drop-while (fn [[_target selector]] (not (selector data))) dispatches))]
     (if (get-in fsm [:fsm target-id])
       (-> fsm
           (update :trace add-trace-segment
@@ -94,6 +95,7 @@
                    :duration-ms (elapsed-ms start-time)})
           (assoc :current-state-id target-id
                  :last-state-id current-state-id
+                 :last-transition transition
                  :data data)
           (post resources))
       (throw (ex-info "invalid target state transition" {:current-state-id current-state-id

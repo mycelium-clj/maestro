@@ -427,6 +427,61 @@
                                (is (nil? err) (str "Unexpected error: " err))
                                (done)))))))))
 
+(defn- record-transitions
+  [seen]
+  (fn [state _resources]
+    (when (:last-state-id state)
+      (swap! seen conj (:last-transition state)))
+    state))
+
+(deftest selected-dispatch-labels-sync
+  (doseq [selected [:a :b]]
+    (let [seen (atom [])
+          spec (fsm/compile
+                {:fsm {:maestro.core/start {:handler (fn [_resources data] data)
+                                            :dispatches [[:next #(= :a (:selected %)) :a]
+                                                         [:next (constantly true) :b]]}
+                       :next {:handler (fn [_resources data] data)
+                              :dispatches [[:maestro.core/end (constantly true)]]}}
+                 :opts {:post (record-transitions seen)}})]
+      (fsm/run spec {} {:data {:selected selected}})
+      (is (= [selected nil] @seen)))))
+
+(deftest selected-dispatch-labels-async
+  (let [seen (atom [])
+        spec (fsm/compile
+              {:fsm {:maestro.core/start {:handler (fn [_resources data callback _error]
+                                                     #?(:clj  (future (callback data))
+                                                        :cljs (js/setTimeout #(callback data) 0)))
+                                          :async? true
+                                          :dispatches [[:next #(= :a (:selected %)) :a]
+                                                       [:next (constantly true) :b]]}
+                     :next {:handler (fn [_resources data] data)
+                            :dispatches [[:maestro.core/end (constantly true)]]}}
+               :opts {:post (record-transitions seen)}})]
+    #?(:clj
+       (do
+         @(fsm/run spec {} {:data {:selected :a}})
+         (is (= [:a nil] @seen)))
+       :cljs
+       (async done
+              (-> (fsm/run spec {} {:data {:selected :a}})
+                  (p/then (fn [_]
+                            (is (= [:a nil] @seen))
+                            (done)))
+                  (p/catch (fn [err]
+                             (is (nil? err) (str "Unexpected error: " err))
+                             (done))))))))
+
+(deftest unlabeled-dispatch-has-nil-transition
+  (let [seen (atom [])
+        spec (fsm/compile
+              {:fsm {:maestro.core/start {:handler (fn [_resources data] data)
+                                          :dispatches [[:maestro.core/end (constantly true)]]}}
+               :opts {:post (record-transitions seen)}})]
+    (fsm/run spec)
+    (is (= [nil] @seen))))
+
 (deftest analyze-reachable-states
   (testing "identifies all reachable states from start"
     (let [analysis (fsm/analyze
