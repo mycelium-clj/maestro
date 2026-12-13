@@ -561,3 +561,37 @@
       (is (empty? (:unreachable analysis)))
       (is (empty? (:no-path-to-end analysis)))
       (is (empty? (:cycles analysis))))))
+
+
+(deftest rethrow-control-signal-sync
+  (let [signal (ex-info "control" {:control true})
+        spec (fsm/compile
+              {:fsm {:maestro.core/start {:handler (fn [_ _] (throw signal))
+                                          :dispatches [[:maestro.core/end (constantly true)]]}}
+               :opts {:rethrow? #(-> % ex-data :control)}})]
+    (is (identical? signal
+                    (try
+                      (fsm/run spec)
+                      (catch #?(:clj Exception :cljs :default) e e))))))
+
+(deftest rethrow-control-signal-async-error-callback
+  (let [signal (ex-info "control" {:control true})
+        spec (fsm/compile
+              {:fsm {:maestro.core/start {:handler (fn [_ _ _ error-callback]
+                                                     #?(:clj  (future (error-callback signal))
+                                                        :cljs (js/setTimeout #(error-callback signal) 0)))
+                                          :async? true
+                                          :dispatches [[:maestro.core/end (constantly true)]]}}
+               :opts {:rethrow? #(-> % ex-data :control)}})]
+    #?(:clj
+       (let [thrown (try @(fsm/run spec) nil (catch Exception e e))]
+         (is (identical? signal (or (ex-cause thrown) thrown))))
+       :cljs
+       (async done
+              (-> (fsm/run spec)
+                  (p/then (fn [_]
+                            (is false "control signal unexpectedly resolved")
+                            (done)))
+                  (p/catch (fn [err]
+                             (is (identical? signal err))
+                             (done))))))))

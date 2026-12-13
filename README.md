@@ -57,6 +57,7 @@ The spec contains the following keys:
   * `:subscriptions` - subscriptions to state changes for executing side effects
   * `:pre` - function called before the handler executes, accepts the current FSM state and resources, returns the FSM state
   * `:post` - function called after the handler executes, accepts the current FSM state and resources, returns the FSM state
+  * `:rethrow?` - optional predicate selecting control exceptions (including causes) that propagate unchanged instead of becoming FSM errors
 
 ### Complete example
 
