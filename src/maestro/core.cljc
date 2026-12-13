@@ -200,7 +200,7 @@
                              (vreset! next-state
                                       (resolve-next-state fsm resources dispatches post result-data start-time))
                              (catch #?(:clj Exception :cljs :default) e
-                               (when (and rethrow? (rethrow? e)) (throw e))
+                               (when-let [signal (control-signal rethrow? e)] (throw signal))
                                (vreset! error-state
                                         (-> (update fsm :trace add-trace-segment
                                                     max-trace
@@ -248,37 +248,40 @@
 
                      :else
                      (let [start-time (current-time)
-                           d (p/deferred)]
-                       (let [callback (fn [result-data]
-                                        (try
-                                          (let [next (resolve-next-state fsm resources dispatches
-                                                                         post result-data start-time)]
-                                            (p/resolve d next))
-                                          (catch #?(:clj Exception :cljs :default) e
-                                            (when (and rethrow? (rethrow? e)) (throw e))
-                                            (p/resolve d
-                                                       (-> (update fsm :trace add-trace-segment
-                                                                   max-trace
-                                                                   {:state-id    current-state-id
-                                                                    :status      :error
-                                                                    :duration-ms (elapsed-ms start-time)})
-                                                           (assoc :current-state-id ::error :error e))))))
-                             error-callback (fn [error]
-                                              (if-let [signal (control-signal rethrow? error)]
-                                                (p/reject d signal)
-                                                (p/resolve d
-                                                         (-> (update fsm :trace add-trace-segment
-                                                                     max-trace
-                                                                     {:state-id    current-state-id
-                                                                      :status      :error
-                                                                      :duration-ms (elapsed-ms start-time)})
-                                                             (assoc :current-state-id ::error
-                                                                    :error error)))))]
-                         (handler resources data callback error-callback))
-                       ;; If handler resolved the deferred synchronously, loop
-                       ;; instead of chaining via p/then to stay stack-safe.
-                       (if (p/done? d)
+                           d (p/deferred)
+                           error-fsm (fn [error]
+                                       (-> (update fsm :trace add-trace-segment
+                                                   max-trace
+                                                   {:state-id current-state-id
+                                                    :status :error
+                                                    :duration-ms (elapsed-ms start-time)})
+                                           (assoc :current-state-id ::error :error error)))
+                           reject-or-error (fn [error]
+                                             (if-let [signal (control-signal rethrow? error)]
+                                               (p/reject d signal)
+                                               (p/resolve d (error-fsm error))))
+                           callback (fn [result-data]
+                                      (try
+                                        (p/resolve d
+                                                   (resolve-next-state fsm resources dispatches
+                                                                       post result-data start-time))
+                                        (catch #?(:clj Exception :cljs :default) e
+                                          (reject-or-error e))))
+                           error-callback reject-or-error]
+                       (try
+                         (handler resources data callback error-callback)
+                         (catch #?(:clj Exception :cljs :default) e
+                           (if-let [signal (control-signal rethrow? e)]
+                             (p/reject d signal)
+                             (throw e))))
+                       (cond
+                         (p/resolved? d)
                          (recur (pre (p/extract d) resources))
+
+                         (p/done? d)
+                         d
+
+                         :else
                          (p/then d (fn [next-fsm]
                                      (step (pre next-fsm resources))))))))))]
     (step (pre initial resources))))
